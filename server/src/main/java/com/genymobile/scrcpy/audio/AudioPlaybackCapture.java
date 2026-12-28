@@ -14,6 +14,9 @@ import android.media.AudioRecord;
 import android.media.MediaCodec;
 import android.os.Build;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 
@@ -67,6 +70,35 @@ public final class AudioPlaybackCapture implements AudioCapture {
                 AudioAttributes attributes = new AudioAttributes.Builder().setUsage(usage).build();
                 // audioMixingRuleBuilder.addMixRule(AudioMixingRule.RULE_MATCH_ATTRIBUTE_USAGE, attributes);
                 addMixRuleMethod.invoke(audioMixingRuleBuilder, ruleMatchAttributeUsageConstant, attributes);
+            }
+
+            // RapScrcpy extension: optional per-UID audio filter via /data/local/tmp/rapscrcpy_audio_uid
+            // Format: "match:<uid1>,<uid2>" or "exclude:<uid1>,<uid2>"
+            File uidCfgFile = new File("/data/local/tmp/rapscrcpy_audio_uid");
+            if (uidCfgFile.exists() && uidCfgFile.canRead()) {
+                try (BufferedReader br = new BufferedReader(new FileReader(uidCfgFile))) {
+                    String cfgLine = br.readLine();
+                    if (cfgLine != null) {
+                        String trimmed = cfgLine.trim().toLowerCase();
+                        boolean isExclude = trimmed.startsWith("exclude:");
+                        boolean isMatch = trimmed.startsWith("match:");
+                        if (isMatch || isExclude) {
+                            String fieldName = isExclude ? "RULE_EXCLUDE_UID" : "RULE_MATCH_UID";
+                            int ruleUidConstant = audioMixingRuleClass.getField(fieldName).getInt(null);
+                            String rawList = trimmed.substring(trimmed.indexOf(':') + 1).trim();
+                            for (String part : rawList.split(",")) {
+                                String uidStr = part.trim();
+                                if (!uidStr.isEmpty()) {
+                                    int uidVal = Integer.parseInt(uidStr);
+                                    addMixRuleMethod.invoke(audioMixingRuleBuilder, ruleUidConstant, Integer.valueOf(uidVal));
+                                    Ln.i("RapScrcpy audio filter: " + fieldName + "=" + uidVal);
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception filterErr) {
+                    Ln.w("RapScrcpy audio UID filter skipped: " + filterErr.getMessage());
+                }
             }
 
             // audioMixingRuleBuilder.voiceCommunicationCaptureAllowed(true);
