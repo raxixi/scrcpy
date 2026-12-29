@@ -18,6 +18,7 @@ import android.os.Build;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -32,6 +33,15 @@ import java.util.regex.Pattern;
 public final class AudioPlaybackCapture implements AudioCapture {
 
     private static final String FILTER_FILE = "/data/local/tmp/rapscrcpy_audio_uid";
+    private static final String LOG_FILE = "/data/local/tmp/r4x_audio.log";
+
+    private static void logDiag(String msg) {
+        Ln.i(msg);
+        try (FileOutputStream fos = new FileOutputStream(LOG_FILE, true)) {
+            fos.write((System.currentTimeMillis() + " " + msg + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        }
+    }
     private static final Pattern DISPLAY_PATTERN = Pattern.compile("Display #(\\d+)");
     private static final Pattern PKG_PATTERN = Pattern.compile("([a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z0-9_]+)+)/");
 
@@ -189,37 +199,45 @@ public final class AudioPlaybackCapture implements AudioCapture {
         if (policy == null) {
             return;
         }
+        String[] candidates = {"unregisterAudioPolicy", "unregisterAudioPolicyAsync", "unregisterAudioPolicyStatic", "unregisterAudioPolicyAsyncStatic"};
         try {
             Class<?> audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy");
-            Method unregisterMethod = AudioManager.class.getDeclaredMethod("unregisterAudioPolicyAsyncStatic", audioPolicyClass);
-            unregisterMethod.setAccessible(true);
-            unregisterMethod.invoke(null, policy);
-        } catch (Exception e) {
-            try {
-                Class<?> audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy");
-                Method unregisterMethod = AudioManager.class.getDeclaredMethod("unregisterAudioPolicy", audioPolicyClass);
-                unregisterMethod.setAccessible(true);
-                unregisterMethod.invoke(null, policy);
-            } catch (Exception ignored) {
+            for (String mName : candidates) {
+                try {
+                    Method m = AudioManager.class.getDeclaredMethod(mName, audioPolicyClass);
+                    m.setAccessible(true);
+                    m.invoke(null, policy);
+                    logDiag("Unregistered policy via AudioManager." + mName);
+                    return;
+                } catch (NoSuchMethodException ignored) {
+                } catch (Exception e) {
+                    try {
+                        AudioManager am = (AudioManager) FakeContext.get().getSystemService(Context.AUDIO_SERVICE);
+                        Method m = AudioManager.class.getDeclaredMethod(mName, audioPolicyClass);
+                        m.setAccessible(true);
+                        m.invoke(am, policy);
+                        logDiag("Unregistered policy via am." + mName);
+                        return;
+                    } catch (Exception e2) {
+                        logDiag("Unregister failed via " + mName + ": " + e2.getMessage());
+                    }
+                }
             }
+            logDiag("WARN: no unregisterAudioPolicy method worked");
+        } catch (Exception e) {
+            logDiag("WARN: releasePolicy error: " + e.getMessage());
         }
     }
 
     private void applyFilter(String mode, Set<Integer> uids) throws AudioCaptureException {
-        Object[] created = createAudioRecordAndPolicy(mode, uids);
-        AudioRecord newRec = (AudioRecord) created[0];
-        Object newPolicy = created[1];
-        newRec.startRecording();
-        AudioRecordReader newReader = new AudioRecordReader(newRec);
-
         AudioRecord oldRec;
         Object oldPolicy;
         synchronized (lock) {
             oldRec = recorder;
             oldPolicy = activeAudioPolicy;
-            recorder = newRec;
-            activeAudioPolicy = newPolicy;
-            reader = newReader;
+            recorder = null;
+            activeAudioPolicy = null;
+            reader = null;
         }
         if (oldRec != null) {
             try {
@@ -227,7 +245,27 @@ public final class AudioPlaybackCapture implements AudioCapture {
             } catch (Exception ignored) {
             }
         }
-        releasePolicyQuietly(oldPolicy);
+        if (oldPolicy != null) {
+            releasePolicyQuietly(oldPolicy);
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException ignored) {
+            }
+        }
+
+        logDiag("applyFilter mode=" + mode + " uids=" + uids);
+        Object[] created = createAudioRecordAndPolicy(mode, uids);
+        AudioRecord newRec = (AudioRecord) created[0];
+        Object newPolicy = created[1];
+        newRec.startRecording();
+        AudioRecordReader newReader = new AudioRecordReader(newRec);
+
+        synchronized (lock) {
+            recorder = newRec;
+            activeAudioPolicy = newPolicy;
+            reader = newReader;
+        }
+        logDiag("applyFilter OK mode=" + mode + " uids=" + uids);
     }
 
     private void startAutoDexMonitor() {
@@ -239,14 +277,14 @@ public final class AudioPlaybackCapture implements AudioCapture {
                     Set<Integer> rawDex = queryDexUids();
                     Set<Integer> next = rawDex.isEmpty() ? Collections.singleton(999999) : rawDex;
                     if (!next.equals(lastAppliedExcluded)) {
-                        Ln.i("R4x auto:dex redirect DeX-only UIDs to laptop/TV: " + rawDex);
+                        logDiag("R4x auto:dex redirect DeX-only UIDs to laptop/TV: " + rawDex);
                         applyFilter("match_strict", next);
                         lastAppliedExcluded = next;
                     }
                 } catch (InterruptedException ie) {
                     break;
                 } catch (Exception e) {
-                    Ln.w("R4x auto:dex poll skipped: " + e.getMessage());
+                    logDiag("R4x auto:dex poll ERROR: " + e.getMessage());
                 }
             }
         }, "r4x-auto-dex-audio");
@@ -270,7 +308,8 @@ public final class AudioPlaybackCapture implements AudioCapture {
             Set<Integer> rawDex = queryDexUids();
             Set<Integer> initial = rawDex.isEmpty() ? Collections.singleton(999999) : rawDex;
             lastAppliedExcluded = initial;
-            Ln.i("R4x auto:dex STRICT enabled, DeX-only UIDs: " + rawDex);
+            try { new File(LOG_FILE).delete(); } catch (Exception ignored) {}
+            logDiag("R4x auto:dex STRICT enabled, DeX-only UIDs: " + rawDex);
             applyFilter("match_strict", initial);
             startAutoDexMonitor();
         } else if (spec.startsWith("match:") || spec.startsWith("exclude:")) {
