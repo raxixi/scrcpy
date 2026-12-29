@@ -37,10 +37,6 @@ public final class AudioPlaybackCapture implements AudioCapture {
 
     private static void logDiag(String msg) {
         Ln.i(msg);
-        try (FileOutputStream fos = new FileOutputStream(LOG_FILE, true)) {
-            fos.write((System.currentTimeMillis() + " " + msg + "\n").getBytes(StandardCharsets.UTF_8));
-        } catch (Exception ignored) {
-        }
     }
     private static final Pattern DISPLAY_PATTERN = Pattern.compile("Display #(\\d+)");
     private static final Pattern PKG_PATTERN = Pattern.compile("([a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z0-9_]+)+)/");
@@ -89,13 +85,36 @@ public final class AudioPlaybackCapture implements AudioCapture {
                 String line;
                 int currentDisplay = -1;
                 while ((line = br.readLine()) != null) {
-                    Matcher dm = DISPLAY_PATTERN.matcher(line);
-                    if (dm.find() && line.trim().startsWith("Display #")) {
-                        currentDisplay = Integer.parseInt(dm.group(1));
+                    String trimmed = line.trim();
+                    if (trimmed.startsWith("Display #")) {
+                        Matcher dm = DISPLAY_PATTERN.matcher(trimmed);
+                        if (dm.find()) {
+                            currentDisplay = Integer.parseInt(dm.group(1));
+                            continue;
+                        }
+                    }
+                    // Stop capturing Display #N once global/recents/WM sections start
+                    if (currentDisplay > 0 && (
+                            trimmed.startsWith("ActivityTaskSupervisor") ||
+                            trimmed.startsWith("TaskSupervisor") ||
+                            trimmed.startsWith("Recent tasks") ||
+                            trimmed.startsWith("mLastOrientationSource") ||
+                            trimmed.startsWith("deepestLastOrientationSource") ||
+                            trimmed.startsWith("mFocusedApp=") ||
+                            trimmed.startsWith("GlobalConfiguration") ||
+                            trimmed.startsWith("ResumedActivity:") ||
+                            trimmed.startsWith("WINDOW MANAGER"))) {
+                        currentDisplay = -1;
                         continue;
                     }
-                    if (currentDisplay > 0 && (line.contains("ActivityRecord{") || line.contains("mResumedActivity") || line.contains("topResumedActivity") || line.contains("realActivity="))) {
-                        Matcher pm = PKG_PATTERN.matcher(line);
+                    if (currentDisplay > 0 && (
+                            trimmed.startsWith("topResumedActivity=") ||
+                            trimmed.startsWith("mResumedActivity:") ||
+                            trimmed.startsWith("Resumed:") ||
+                            trimmed.startsWith("realActivity=") ||
+                            trimmed.startsWith("* Hist ") ||
+                            trimmed.contains("mLastPausedActivity:"))) {
+                        Matcher pm = PKG_PATTERN.matcher(trimmed);
                         if (pm.find()) {
                             dexPkgs.add(pm.group(1));
                         }
@@ -113,7 +132,8 @@ public final class AudioPlaybackCapture implements AudioCapture {
         Set<Integer> dexUids = new TreeSet<>();
         PackageManager pm = FakeContext.get().getPackageManager();
         for (String pkg : dexPkgs) {
-            if (pkg.toLowerCase(java.util.Locale.ROOT).contains("launcher") || pkg.equals("com.android.systemui") || pkg.equals("id.raxixi.r4xpad")) {
+            String lp = pkg.toLowerCase(java.util.Locale.ROOT);
+            if (lp.contains("launcher") || lp.equals("com.android.systemui") || lp.startsWith("id.raxixi.")) {
                 continue;
             }
             try {
@@ -285,6 +305,14 @@ public final class AudioPlaybackCapture implements AudioCapture {
                     Set<Integer> rawDex = queryDexUids();
                     Set<Integer> next = rawDex.isEmpty() ? Collections.singleton(999999) : rawDex;
                     if (!next.equals(lastAppliedExcluded)) {
+                        if (rawDex.isEmpty()) {
+                            // Confirm once after 800ms before dropping to dummy UID (prevents glitch on alt-tab)
+                            Thread.sleep(800);
+                            if (stopped) break;
+                            rawDex = queryDexUids();
+                            next = rawDex.isEmpty() ? Collections.singleton(999999) : rawDex;
+                            if (next.equals(lastAppliedExcluded)) continue;
+                        }
                         logDiag("R4x auto:dex redirect DeX-only UIDs to laptop/TV: " + rawDex);
                         applyFilter("match_strict", next);
                         lastAppliedExcluded = next;
@@ -316,7 +344,6 @@ public final class AudioPlaybackCapture implements AudioCapture {
             Set<Integer> rawDex = queryDexUids();
             Set<Integer> initial = rawDex.isEmpty() ? Collections.singleton(999999) : rawDex;
             lastAppliedExcluded = initial;
-            try { new File(LOG_FILE).delete(); } catch (Exception ignored) {}
             logDiag("R4x auto:dex STRICT enabled, DeX-only UIDs: " + rawDex);
             applyFilter("match_strict", initial);
             startAutoDexMonitor();
