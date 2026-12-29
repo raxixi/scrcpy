@@ -110,7 +110,7 @@ public final class AudioPlaybackCapture implements AudioCapture {
         Set<Integer> dexUids = new TreeSet<>();
         PackageManager pm = FakeContext.get().getPackageManager();
         for (String pkg : dexPkgs) {
-            if (pkg.contains("launcher") || pkg.equals("com.android.systemui") || pkg.equals("id.raxixi.r4xpad")) {
+            if (pkg.toLowerCase(java.util.Locale.ROOT).contains("launcher") || pkg.equals("com.android.systemui") || pkg.equals("id.raxixi.r4xpad")) {
                 continue;
             }
             try {
@@ -272,7 +272,7 @@ public final class AudioPlaybackCapture implements AudioCapture {
         autoFilterThread = new Thread(() -> {
             while (!stopped) {
                 try {
-                    Thread.sleep(1800);
+                    Thread.sleep(1000);
                     if (stopped) break;
                     Set<Integer> rawDex = queryDexUids();
                     Set<Integer> next = rawDex.isEmpty() ? Collections.singleton(999999) : rawDex;
