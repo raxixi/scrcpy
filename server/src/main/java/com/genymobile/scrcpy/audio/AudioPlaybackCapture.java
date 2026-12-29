@@ -67,8 +67,7 @@ public final class AudioPlaybackCapture implements AudioCapture {
         return "";
     }
 
-    private Set<Integer> queryMainOnlyUids() {
-        Set<String> mainPkgs = new HashSet<>();
+    private Set<Integer> queryDexUids() {
         Set<String> dexPkgs = new HashSet<>();
         Process proc = null;
         try {
@@ -82,15 +81,10 @@ public final class AudioPlaybackCapture implements AudioCapture {
                         currentDisplay = Integer.parseInt(dm.group(1));
                         continue;
                     }
-                    if (currentDisplay >= 0 && (line.contains("ActivityRecord{") || line.contains("mResumedActivity") || line.contains("topResumedActivity") || line.contains("realActivity="))) {
+                    if (currentDisplay > 0 && (line.contains("ActivityRecord{") || line.contains("mResumedActivity") || line.contains("topResumedActivity") || line.contains("realActivity="))) {
                         Matcher pm = PKG_PATTERN.matcher(line);
                         if (pm.find()) {
-                            String pkg = pm.group(1);
-                            if (currentDisplay == 0) {
-                                mainPkgs.add(pkg);
-                            } else {
-                                dexPkgs.add(pkg);
-                            }
+                            dexPkgs.add(pm.group(1));
                         }
                     }
                 }
@@ -103,23 +97,21 @@ public final class AudioPlaybackCapture implements AudioCapture {
             }
         }
 
-        mainPkgs.removeAll(dexPkgs);
-        Set<Integer> excludedUids = new TreeSet<>();
+        Set<Integer> dexUids = new TreeSet<>();
         PackageManager pm = FakeContext.get().getPackageManager();
-        for (String pkg : mainPkgs) {
-            // Skip launchers/systemui so system audio is untouched unless it's a real user app
+        for (String pkg : dexPkgs) {
             if (pkg.contains("launcher") || pkg.equals("com.android.systemui") || pkg.equals("id.raxixi.r4xpad")) {
                 continue;
             }
             try {
                 int uid = pm.getApplicationInfo(pkg, 0).uid;
                 if (uid >= 10000) {
-                    excludedUids.add(uid);
+                    dexUids.add(uid);
                 }
             } catch (Exception ignored) {
             }
         }
-        return excludedUids;
+        return dexUids;
     }
 
     @SuppressLint("PrivateApi")
@@ -135,9 +127,9 @@ public final class AudioPlaybackCapture implements AudioCapture {
             AudioAttributes mediaAttr = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build();
             addRuleMethod.invoke(audioMixingRuleBuilder, mediaAttr, ruleMatchAttributeUsage);
 
-            if (!uids.isEmpty() && ("match".equals(mode) || "exclude".equals(mode))) {
+            if (!uids.isEmpty() && ("match".equals(mode) || "match_strict".equals(mode) || "exclude".equals(mode))) {
                 try {
-                    String fieldName = "match".equals(mode) ? "RULE_MATCH_UID" : "RULE_EXCLUDE_UID";
+                    String fieldName = ("match".equals(mode) || "match_strict".equals(mode)) ? "RULE_MATCH_UID" : "RULE_EXCLUDE_UID";
                     int ruleUidConstant = audioMixingRuleClass.getField(fieldName).getInt(null);
                     Method addMixRuleMethod = audioMixingRuleBuilderClass.getMethod("addMixRule", int.class, Object.class);
                     for (int uidVal : uids) {
@@ -161,7 +153,7 @@ public final class AudioPlaybackCapture implements AudioCapture {
             Method setFormat = audioMixBuilder.getClass().getMethod("setFormat", AudioFormat.class);
             setFormat.invoke(audioMixBuilder, AudioConfig.createAudioFormat());
 
-            String routeFlagName = keepPlayingOnDevice ? "ROUTE_FLAG_LOOP_BACK_RENDER" : "ROUTE_FLAG_LOOP_BACK";
+            String routeFlagName = (!"match_strict".equals(mode) && keepPlayingOnDevice) ? "ROUTE_FLAG_LOOP_BACK_RENDER" : "ROUTE_FLAG_LOOP_BACK";
             int routeFlags = audioMixClass.getField(routeFlagName).getInt(null);
             Method setRouteFlags = audioMixBuilder.getClass().getMethod("setRouteFlags", int.class);
             setRouteFlags.invoke(audioMixBuilder, routeFlags);
@@ -244,10 +236,11 @@ public final class AudioPlaybackCapture implements AudioCapture {
                 try {
                     Thread.sleep(1800);
                     if (stopped) break;
-                    Set<Integer> next = queryMainOnlyUids();
+                    Set<Integer> rawDex = queryDexUids();
+                    Set<Integer> next = rawDex.isEmpty() ? Collections.singleton(999999) : rawDex;
                     if (!next.equals(lastAppliedExcluded)) {
-                        Ln.i("R4x auto:dex update excluded UIDs: " + next);
-                        applyFilter("exclude", next);
+                        Ln.i("R4x auto:dex redirect DeX-only UIDs to laptop/TV: " + rawDex);
+                        applyFilter("match_strict", next);
                         lastAppliedExcluded = next;
                     }
                 } catch (InterruptedException ie) {
@@ -274,10 +267,11 @@ public final class AudioPlaybackCapture implements AudioCapture {
         stopped = false;
         String spec = readFilterSpec();
         if ("auto:dex".equalsIgnoreCase(spec)) {
-            Set<Integer> initial = queryMainOnlyUids();
+            Set<Integer> rawDex = queryDexUids();
+            Set<Integer> initial = rawDex.isEmpty() ? Collections.singleton(999999) : rawDex;
             lastAppliedExcluded = initial;
-            Ln.i("R4x auto:dex enabled, initial excluded UIDs: " + initial);
-            applyFilter("exclude", initial);
+            Ln.i("R4x auto:dex STRICT enabled, DeX-only UIDs: " + rawDex);
+            applyFilter("match_strict", initial);
             startAutoDexMonitor();
         } else if (spec.startsWith("match:") || spec.startsWith("exclude:")) {
             String mode = spec.startsWith("match:") ? "match" : "exclude";
