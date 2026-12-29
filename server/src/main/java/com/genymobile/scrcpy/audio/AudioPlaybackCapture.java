@@ -52,6 +52,9 @@ public final class AudioPlaybackCapture implements AudioCapture {
     private volatile Object activeAudioPolicy;
     private volatile AudioRecordReader reader;
     private volatile boolean stopped;
+    private volatile boolean swapping;
+    private long lastPtsUs;
+    private static final byte[] SILENCE = new byte[1024];
 
     private Thread autoFilterThread;
     private Set<Integer> lastAppliedExcluded = Collections.emptySet();
@@ -230,6 +233,8 @@ public final class AudioPlaybackCapture implements AudioCapture {
     }
 
     private void applyFilter(String mode, Set<Integer> uids) throws AudioCaptureException {
+        swapping = true;
+        try {
         AudioRecord oldRec;
         Object oldPolicy;
         synchronized (lock) {
@@ -266,6 +271,9 @@ public final class AudioPlaybackCapture implements AudioCapture {
             reader = newReader;
         }
         logDiag("applyFilter OK mode=" + mode + " uids=" + uids);
+        } finally {
+            swapping = false;
+        }
     }
 
     private void startAutoDexMonitor() {
@@ -356,17 +364,46 @@ public final class AudioPlaybackCapture implements AudioCapture {
         releasePolicyQuietly(oldPolicy);
     }
 
+    private int writeSilence(ByteBuffer outDirectBuffer, MediaCodec.BufferInfo outBufferInfo) {
+        try {
+            Thread.sleep(5);
+        } catch (InterruptedException ignored) {
+        }
+        int len = Math.min(SILENCE.length, outDirectBuffer.capacity());
+        outDirectBuffer.clear();
+        outDirectBuffer.put(SILENCE, 0, len);
+        long pts = Math.max(System.nanoTime() / 1000L, lastPtsUs + 5333L);
+        lastPtsUs = pts;
+        outBufferInfo.set(0, len, pts, 0);
+        return len;
+    }
+
     @Override
     @TargetApi(AndroidVersions.API_24_ANDROID_7_0)
     public int read(ByteBuffer outDirectBuffer, MediaCodec.BufferInfo outBufferInfo) {
-        AudioRecordReader r = reader;
-        if (r == null) {
-            try {
-                Thread.sleep(10);
-            } catch (InterruptedException ignored) {
+        while (!stopped) {
+            AudioRecordReader r = reader;
+            if (r == null || swapping) {
+                return writeSilence(outDirectBuffer, outBufferInfo);
             }
-            return 0;
+            int n = r.read(outDirectBuffer, outBufferInfo);
+            if (n > 0) {
+                long pts = outBufferInfo.presentationTimeUs;
+                if (pts <= lastPtsUs) {
+                    pts = lastPtsUs + 21L;
+                    outBufferInfo.presentationTimeUs = pts;
+                }
+                lastPtsUs = pts;
+                return n;
+            }
+            // During AudioPolicy swap, old AudioRecord.release() causes transient <=0 return.
+            // Feed silence so AudioEncoder never exits!
+            if (swapping || reader != r) {
+                return writeSilence(outDirectBuffer, outBufferInfo);
+            }
+            logDiag("WARN: audio read returned " + n + ", feeding silence");
+            return writeSilence(outDirectBuffer, outBufferInfo);
         }
-        return r.read(outDirectBuffer, outBufferInfo);
+        return -1;
     }
 }
